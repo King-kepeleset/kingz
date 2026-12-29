@@ -1,0 +1,773 @@
+name: Build APK - Unified
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_type:
+        description: 'Project Type'
+        required: true
+        default: 'web2apk'
+        type: choice
+        options:
+          - web2apk
+          - flutter
+          - native
+      app_name:
+        description: 'Nama Aplikasi'
+        required: true
+        default: 'SyncXxX'
+      package_name:
+        description: 'Package Name (com.xxx.xxx)'
+        required: true
+        default: 'com.example.app'
+      version_name:
+        description: 'Version Name'
+        required: true
+        default: '1.0.0'
+      version_code:
+        description: 'Version Code (angka)'
+        required: true
+        default: '1'
+      build_type:
+        description: 'Build Type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      website_url:
+        description: 'URL Website (khusus web2apk)'
+        required: false
+        default: 'https://example.com'
+      chat_id:
+        description: 'Telegram Chat ID (opsional, kosongkan jika tidak perlu)'
+        required: false
+        default: ''
+      bot_token:
+        description: 'Telegram Bot Token (opsional, kosongkan jika tidak perlu)'
+        required: false
+        default: ''
+      flutter_version:
+        description: 'Versi Flutter (kosong = stable terbaru)'
+        required: false
+        default: ''
+  push:
+    branches:
+      - build
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      # ============================================================
+      # 1. TENTUKAN KONFIGURASI (input / build-config.json / default)
+      # ============================================================
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine build configuration
+        id: cfg
+        env:
+          IN_TYPE: ${{ inputs.project_type }}
+          IN_APP: ${{ inputs.app_name }}
+          IN_PKG: ${{ inputs.package_name }}
+          IN_VNAME: ${{ inputs.version_name }}
+          IN_VCODE: ${{ inputs.version_code }}
+          IN_BTYPE: ${{ inputs.build_type }}
+          IN_URL: ${{ inputs.website_url }}
+          IN_CHAT: ${{ inputs.chat_id }}
+          IN_TOKEN: ${{ inputs.bot_token }}
+        run: |
+          set -e
+          put() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr -d '\r\n')" >> "$GITHUB_ENV"; }
+          cfg() { if [ -f build-config.json ]; then jq -r --arg d "$2" ".$1 // \$d" build-config.json; else printf '%s' "$2"; fi; }
+
+          if [ -n "$IN_TYPE" ]; then
+            TYPE="$IN_TYPE"; APP="$IN_APP"; PKG="$IN_PKG"; VNAME="$IN_VNAME"; VCODE="$IN_VCODE"
+            BTYPE="$IN_BTYPE"; URL="$IN_URL"; CHAT="$IN_CHAT"; TOKEN="$IN_TOKEN"
+          else
+            if [ -f flutter-project.zip ]; then AUTO=flutter; elif [ -d android ]; then AUTO=native; else AUTO=web2apk; fi
+            TYPE=$(cfg type "$AUTO"); APP=$(cfg app_name MyApp); PKG=$(cfg package_name com.example.app)
+            VNAME=$(cfg version_name 1.0.0); VCODE=$(cfg version_code 1); BTYPE=$(cfg build_type release)
+            URL=$(cfg url https://example.com); CHAT=$(cfg chat_id ""); TOKEN=$(cfg bot_token "")
+          fi
+
+          # buang karakter yang merusak XML, sed, dan nama file
+          APP=$(printf '%s' "$APP" | tr -d '<>&"\047\\|/:*?$`@')
+          [ -n "$APP" ] || APP=MyApp
+          echo "$PKG" | grep -Eq '^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$' || { echo "❌ Package name tidak valid: $PKG"; exit 1; }
+          echo "$VCODE" | grep -Eq '^[1-9][0-9]*$' || { echo "❌ Version code harus angka"; exit 1; }
+          echo "$VNAME" | grep -Eq '^[0-9A-Za-z._-]+$' || { echo "❌ Version name tidak valid"; exit 1; }
+          [ -n "$TOKEN" ] && echo "::add-mask::$TOKEN"
+
+          put PROJECT_TYPE "$TYPE"; put APP_NAME "$APP"; put PACKAGE_NAME "$PKG"
+          put VERSION_NAME "$VNAME"; put VERSION_CODE "$VCODE"; put BUILD_TYPE "$BTYPE"
+          put WEBSITE_URL "$URL"; put CHAT_ID "$CHAT"; put BOT_TOKEN "$TOKEN"
+          echo "Type=$TYPE App=$APP Package=$PKG Versi=$VNAME+$VCODE Build=$BTYPE"
+
+      # ============================================================
+      # 2. NOTIFY START (opsional)
+      # ============================================================
+      - name: Notify Start (Telegram)
+        if: env.BOT_TOKEN != '' && env.CHAT_ID != ''
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=⏳ <b>Build dimulai!</b>
+
+          🏷️ App: <code>${APP_NAME}</code>
+          📦 Package: <code>${PACKAGE_NAME}</code>
+          🔢 Versi: <code>${VERSION_NAME}</code>+<code>${VERSION_CODE}</code>
+          🔨 Tipe: <code>${BUILD_TYPE}</code>
+          🧩 Jenis: <code>${PROJECT_TYPE}</code>" || true
+
+      # ============================================================
+      # 3. SETUP ENVIRONMENT
+      # ============================================================
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (ImageMagick, jq, unzip, curl, Pillow)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick jq unzip curl
+          pip install -q Pillow
+
+      - name: Generate keystore for signing
+        run: |
+          keytool -genkey -v -keystore release.keystore -alias release \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass password -keypass password \
+            -dname "CN=BuildBot, OU=Dev, O=BuildBot, L=City, S=State, C=ID"
+
+      # ============================================================
+      # 4A. NATIVE BUILD (android/ folder sudah ada)
+      # ============================================================
+      - name: Generate App Icons (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          if [ -f generate_icons.py ]; then
+            python3 generate_icons.py || true
+          fi
+
+      - name: Patch AndroidManifest.xml (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            OLD_PKG=$(grep -oP '(?<=package=")[^"]+' "$MANIFEST" | head -1 || true)
+            if [ -n "$OLD_PKG" ]; then
+              sed -i "s|$OLD_PKG|${PACKAGE_NAME}|g" "$MANIFEST"
+            fi
+            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${APP_NAME}\"|g" "$MANIFEST"
+          fi
+
+      - name: Patch build.gradle (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          GRADLE="android/app/build.gradle"
+          if [ -f "$GRADLE" ]; then
+            sed -i "s|applicationId \"[^\"]*\"|applicationId \"${PACKAGE_NAME}\"|" "$GRADLE"
+            sed -i "s|versionCode [0-9]*|versionCode ${VERSION_CODE}|" "$GRADLE"
+            sed -i "s|versionName \"[^\"]*\"|versionName \"${VERSION_NAME}\"|" "$GRADLE"
+          fi
+
+      - name: Patch strings.xml (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          STRINGS="android/app/src/main/res/values/strings.xml"
+          if [ -f "$STRINGS" ]; then
+            sed -i "s|<string name=\"app_name\">[^<]*</string>|<string name=\"app_name\">${APP_NAME}</string>|g" "$STRINGS"
+          fi
+
+      - name: Setup Gradle Wrapper (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          if [ ! -f android/gradlew ]; then
+            echo "❌ android/gradlew tidak ditemukan"; exit 1
+          fi
+          chmod +x android/gradlew
+          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            mkdir -p android/gradle/wrapper
+            curl -fsSL -o android/gradle/wrapper/gradle-wrapper.jar \
+              "https://raw.githubusercontent.com/gradle/gradle/v8.4.0/gradle/wrapper/gradle-wrapper.jar"
+          fi
+
+      - name: Build APK (native)
+        if: env.PROJECT_TYPE == 'native'
+        run: |
+          set -e
+          cd android
+          if [ "${BUILD_TYPE}" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
+
+      # ============================================================
+      # 4B. WEB2APK BUILD (generate project Android dari URL)
+      # ============================================================
+      - name: Web2APK - Create root gradle files
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          mkdir -p project
+          cat > project/build.gradle <<'EOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.7.3' }
+          }
+          allprojects { repositories { google(); mavenCentral() } }
+          EOF
+          cat > project/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MyApp"
+          include ':app'
+          EOF
+          cat > project/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+
+      - name: Web2APK - Create app/build.gradle
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          mkdir -p project/app
+          cat > project/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.web2apk.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.web2apk.app"
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file("debug.keystore")
+                      storePassword "android"
+                      keyAlias "androiddebugkey"
+                      keyPassword "android"
+                  }
+                  release {
+                      storeFile file("debug.keystore")
+                      storePassword "android"
+                      keyAlias "androiddebugkey"
+                      keyPassword "android"
+                  }
+              }
+              buildTypes {
+                  debug { signingConfig signingConfigs.debug }
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+              implementation 'androidx.core:core-ktx:1.9.0'
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.8.0'
+              implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+              implementation 'androidx.webkit:webkit:1.4.0'
+          }
+          EOF
+
+      - name: Web2APK - Proguard file
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: touch project/app/proguard-rules.pro
+
+      - name: Web2APK - Create Java sources
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          mkdir -p project/app/src/main/java/com/web2apk/app
+          cat > project/app/src/main/java/com/web2apk/app/MainActivity.java <<'EOF'
+          package com.web2apk.app;
+          import android.annotation.SuppressLint;
+          import android.app.DownloadManager;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.view.View;
+          import android.webkit.CookieManager;
+          import android.webkit.DownloadListener;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.ProgressBar;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.appcompat.widget.Toolbar;
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+          public class MainActivity extends AppCompatActivity {
+              private static final String WEBSITE_URL = "URL_PLACEHOLDER";
+              private WebView webView;
+              private ProgressBar progressBar;
+              private SwipeRefreshLayout swipeRefreshLayout;
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+                  webView = findViewById(R.id.webView);
+                  progressBar = findViewById(R.id.progressBar);
+                  swipeRefreshLayout = findViewById(R.id.swipeRefreshLayout);
+                  Toolbar toolbar = findViewById(R.id.toolbar);
+                  setSupportActionBar(toolbar);
+                  if (getSupportActionBar() != null) {
+                      getSupportActionBar().setTitle(getString(R.string.app_name));
+                  }
+                  setupWebView();
+                  swipeRefreshLayout.setOnRefreshListener(() -> webView.reload());
+                  webView.loadUrl(WEBSITE_URL);
+              }
+              @SuppressLint("SetJavaScriptEnabled")
+              private void setupWebView() {
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setBuiltInZoomControls(false);
+                  settings.setDisplayZoomControls(false);
+                  settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  CookieManager cookieManager = CookieManager.getInstance();
+                  cookieManager.setAcceptCookie(true);
+                  cookieManager.setAcceptThirdPartyCookies(webView, true);
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          progressBar.setVisibility(View.GONE);
+                          swipeRefreshLayout.setRefreshing(false);
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          String url = request.getUrl().toString();
+                          if (url.startsWith("tel:") || url.startsWith("mailto:") || url.startsWith("intent:") || url.startsWith("whatsapp:")) {
+                              try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) {}
+                              return true;
+                          }
+                          return false;
+                      }
+                  });
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onProgressChanged(WebView view, int progress) {
+                          progressBar.setProgress(progress);
+                          progressBar.setVisibility(progress >= 100 ? View.GONE : View.VISIBLE);
+                      }
+                  });
+                  webView.setDownloadListener(new DownloadListener() {
+                      @Override
+                      public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
+                          try {
+                              DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+                              String name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype);
+                              String cookie = CookieManager.getInstance().getCookie(url);
+                              if (cookie != null) request.addRequestHeader("Cookie", cookie);
+                              request.addRequestHeader("User-Agent", userAgent);
+                              request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                              request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+                              DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                              dm.enqueue(request);
+                          } catch (Exception e) {
+                              try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) {}
+                          }
+                      }
+                  });
+                  webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+              }
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) { webView.goBack(); return; }
+                  super.onBackPressed();
+              }
+              @Override protected void onResume() { super.onResume(); if (webView != null) webView.onResume(); }
+              @Override protected void onPause()  { if (webView != null) webView.onPause(); super.onPause(); }
+              @Override protected void onDestroy(){ if (webView != null) webView.destroy(); super.onDestroy(); }
+          }
+          EOF
+          cat > project/app/src/main/java/com/web2apk/app/SplashActivity.java <<'EOF'
+          package com.web2apk.app;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import androidx.appcompat.app.AppCompatActivity;
+          public class SplashActivity extends AppCompatActivity {
+              private static final int SPLASH_DELAY = 1800;
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_splash);
+                  new Handler().postDelayed(() -> {
+                      startActivity(new Intent(SplashActivity.this, MainActivity.class));
+                      finish();
+                  }, SPLASH_DELAY);
+              }
+          }
+          EOF
+
+      - name: Web2APK - Create manifest and resources
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          mkdir -p project/app/src/main/res/layout
+          mkdir -p project/app/src/main/res/values
+          cat > project/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+                  <activity android:name=".SplashActivity" android:exported="true" android:theme="@style/SplashTheme">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".MainActivity" android:exported="false"
+                      android:launchMode="singleTop"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode" />
+              </application>
+          </manifest>
+          EOF
+          cat > project/app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+              <androidx.appcompat.widget.Toolbar
+                  android:id="@+id/toolbar"
+                  android:layout_width="match_parent"
+                  android:layout_height="56dp"
+                  android:background="#000000"
+                  app:titleTextColor="#FFFFFF"/>
+              <ProgressBar
+                  android:id="@+id/progressBar"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="4dp"
+                  android:max="100"/>
+              <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                  android:id="@+id/swipeRefreshLayout"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent">
+                  <WebView
+                      android:id="@+id/webView"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"/>
+              </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+          </LinearLayout>
+          EOF
+          cat > project/app/src/main/res/layout/activity_splash.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+              <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_centerInParent="true" android:gravity="center" android:orientation="vertical">
+                  <ImageView android:id="@+id/splashLogo"
+                      android:layout_width="120dp" android:layout_height="120dp"
+                      android:src="@mipmap/ic_launcher" />
+                  <TextView android:id="@+id/splashAppName"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="@string/app_name" android:textSize="26sp"
+                      android:textStyle="bold" android:textColor="#FFFFFF" android:layout_marginTop="20dp" />
+                  <ProgressBar android:id="@+id/splashProgress"
+                      android:layout_width="40dp" android:layout_height="40dp" android:layout_marginTop="30dp" />
+              </LinearLayout>
+          </RelativeLayout>
+          EOF
+          cat > project/app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="colorPrimary">#000000</color>
+              <color name="colorPrimaryDark">#000000</color>
+              <color name="colorAccent">#2196F3</color>
+              <color name="white">#FFFFFF</color>
+              <color name="black">#000000</color>
+          </resources>
+          EOF
+          cat > project/app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">AppName</string>
+              <string name="loading">Loading...</string>
+          </resources>
+          EOF
+          cat > project/app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="android:statusBarColor">#000000</item>
+                  <item name="android:navigationBarColor">#000000</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+              <style name="SplashTheme" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          EOF
+
+      - name: Web2APK - Apply URL, name, icons, package, version, keystore
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          ESC_URL=$(printf '%s' "$WEBSITE_URL" | sed 's/"/%22/g; s/\\/%5C/g; s/[&|]/\\&/g')
+          sed -i "s|URL_PLACEHOLDER|${ESC_URL}|g" project/app/src/main/java/com/web2apk/app/MainActivity.java
+          sed -i "s|<string name=\"app_name\">.*</string>|<string name=\"app_name\">${APP_NAME}</string>|g" project/app/src/main/res/values/strings.xml
+          sed -i "s|applicationId \"com.web2apk.app\"|applicationId \"${PACKAGE_NAME}\"|" project/app/build.gradle
+          sed -i "s|versionCode 1|versionCode ${VERSION_CODE}|" project/app/build.gradle
+          sed -i "s|versionName \"1.0\"|versionName \"${VERSION_NAME}\"|" project/app/build.gradle
+
+          if [ ! -f build-assets/icon.png ] || ! file build-assets/icon.png | grep -q PNG; then
+            echo "⚠️ Icon tidak valid, membuat default..."
+            mkdir -p build-assets
+            convert -size 512x512 xc:blue build-assets/icon.png
+          fi
+          for dpi in "hdpi:72" "mdpi:48" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
+            name="${dpi%%:*}"; size="${dpi##*:}"
+            mkdir -p "project/app/src/main/res/mipmap-$name"
+            convert build-assets/icon.png -resize "${size}x${size}" "project/app/src/main/res/mipmap-$name/ic_launcher.png"
+            cp "project/app/src/main/res/mipmap-$name/ic_launcher.png" "project/app/src/main/res/mipmap-$name/ic_launcher_round.png"
+          done
+          rm -f project/app/debug.keystore
+          keytool -genkey -v -keystore project/app/debug.keystore -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android -dname "CN=Android Debug, O=Android, C=US"
+
+      - name: Web2APK - Build
+        if: env.PROJECT_TYPE == 'web2apk'
+        run: |
+          set -e
+          cd project
+          gradle assembleRelease --no-daemon --stacktrace
+
+      # ============================================================
+      # 4C. FLUTTER BUILD (butuh flutter-project.zip)
+      # ============================================================
+      - name: Prepare Flutter project
+        if: env.PROJECT_TYPE == 'flutter'
+        run: |
+          set -e
+          if [ ! -f flutter-project.zip ]; then
+            echo "❌ flutter-project.zip tidak ditemukan di root repo"; exit 1
+          fi
+          rm -rf flutter-project && mkdir -p flutter-project
+          unzip -q flutter-project.zip -d flutter-project
+
+          FIRST_DIR=$(find flutter-project -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          ROOT_FILES=$(find flutter-project -mindepth 1 -maxdepth 1 | wc -l)
+          if [ "$ROOT_FILES" = "1" ] && [ -n "$FIRST_DIR" ] && [ -f "$FIRST_DIR/pubspec.yaml" ]; then
+            TMP_DIR=$(mktemp -d)
+            cp -R "$FIRST_DIR"/. "$TMP_DIR"/
+            rm -rf flutter-project && mkdir -p flutter-project
+            cp -R "$TMP_DIR"/. flutter-project/
+          fi
+
+          if [ ! -f flutter-project/pubspec.yaml ]; then
+            echo "❌ pubspec.yaml tidak ditemukan setelah unzip"; exit 1
+          fi
+
+      - name: Setup Flutter SDK
+        if: env.PROJECT_TYPE == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version || 'any' }}
+          cache: true
+
+      - name: Build Flutter APK
+        if: env.PROJECT_TYPE == 'flutter'
+        shell: bash
+        run: |
+          set -eo pipefail
+          cd flutter-project
+          flutter --version
+          PNAME=$(grep -m1 "^name:" pubspec.yaml | awk "{print \$2}" | tr -d "\r\"'")
+
+          patch_android() {
+            for G in android/app/build.gradle android/app/build.gradle.kts; do
+              [ -f "$G" ] || continue
+              sed -i -E "s/(applicationId[[:space:]]*=?[[:space:]]*)[\"'][^\"']*[\"']/\1\"${PACKAGE_NAME}\"/" "$G"
+            done
+            M=android/app/src/main/AndroidManifest.xml
+            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${APP_NAME}\"|" "$M"
+            grep -q 'android.permission.INTERNET' "$M" || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
+          }
+
+          build() {
+            flutter pub get && flutter build apk "--${BUILD_TYPE}" --build-name="$VERSION_NAME" --build-number="$VERSION_CODE"
+          }
+
+          [ -d android ] || flutter create --platforms=android --project-name "$PNAME" .
+          patch_android
+          if ! build; then
+            echo "⚠️ Build gagal, coba lagi dengan folder android baru"
+            mv android ../android.bak
+            flutter create --platforms=android --project-name "$PNAME" .
+            cp ../android.bak/app/src/main/AndroidManifest.xml android/app/src/main/
+            cp -R ../android.bak/app/src/main/res/. android/app/src/main/res/
+            [ -f ../android.bak/app/google-services.json ] && cp ../android.bak/app/google-services.json android/app/
+            patch_android
+            flutter clean
+            build
+          fi
+
+      # ============================================================
+      # 5. SIGN APK (release, semua tipe)
+      # ============================================================
+      - name: Sign APK (release)
+        if: env.BUILD_TYPE == 'release'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD || 'password' }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS || 'release' }}
+        run: |
+          set -e
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          fi
+          BUILD_TOOLS=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          for DIR in project/app/build/outputs/apk/release flutter-project/build/app/outputs/flutter-apk android/app/build/outputs/apk/release; do
+            [ -d "$DIR" ] || continue
+            find "$DIR" -name '*.apk' | while read -r f; do
+              "$APKSIGNER" sign --ks release.keystore --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS --key-pass env:KS_PASS "$f"
+              "$APKSIGNER" verify "$f"
+            done
+          done
+
+      # ============================================================
+      # 6. COLLECT OUTPUT
+      # ============================================================
+      - name: Collect output APKs
+        run: |
+          set -e
+          mkdir -p output
+          find project/app/build/outputs/apk -name "*.apk" 2>/dev/null | while read f; do
+            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_web2apk.apk"
+          done
+          find flutter-project/build/app/outputs/flutter-apk -name "*.apk" 2>/dev/null | while read f; do
+            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_flutter.apk"
+          done
+          find android/app/build/outputs/apk -name "*.apk" 2>/dev/null | while read f; do
+            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_native.apk"
+          done
+          ls -lh output/
+          if [ -z "$(ls -A output 2>/dev/null)" ]; then
+            echo "❌ Tidak ada APK yang dihasilkan"; exit 1
+          fi
+
+      # ============================================================
+      # 7. UPLOAD ARTIFACT
+      # ============================================================
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-v${{ env.VERSION_NAME }}-${{ env.BUILD_TYPE }}
+          path: output/*.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      # ============================================================
+      # 8. NOTIFY SUCCESS (Telegram, opsional)
+      # ============================================================
+      - name: Send APK to Telegram
+        if: env.BOT_TOKEN != '' && env.CHAT_ID != ''
+        run: |
+          set +e
+          for APK in output/*.apk; do
+            [ -f "$APK" ] || continue
+            SIZE=$(du -sh "$APK" | cut -f1)
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+              -F "chat_id=${CHAT_ID}" \
+              -F "document=@${APK}" \
+              -F "parse_mode=HTML" \
+              -F "caption=✅ <b>Build Selesai!</b>
+
+          🏷️ <b>App:</b> ${APP_NAME}
+          📦 <b>Package:</b> <code>${PACKAGE_NAME}</code>
+          🔢 <b>Versi:</b> <code>${VERSION_NAME}</code> (code: ${VERSION_CODE})
+          🔨 <b>Tipe:</b> <code>${BUILD_TYPE}</code>
+          🧩 <b>Jenis:</b> <code>${PROJECT_TYPE}</code>
+          📁 <b>Size:</b> <code>${SIZE}</code>
+
+          ⚡ by @Zyvarno1" || true
+          done
+
+      # ============================================================
+      # 9. NOTIFY FAILURE (Telegram, opsional)
+      # ============================================================
+      - name: Notify Failure
+        if: failure() && env.BOT_TOKEN != '' && env.CHAT_ID != ''
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=❌ <b>Build Gagal!</b>
+
+          🏷️ App: <code>${APP_NAME}</code>
+          📦 Package: <code>${PACKAGE_NAME}</code>
+          🧩 Jenis: <code>${PROJECT_TYPE}</code>
+
+          🔗 https://github.com/${{ github.repository }}/actions" || true
