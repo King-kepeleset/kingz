@@ -95,17 +95,21 @@ jobs:
             BTYPE="$IN_BTYPE"; URL="$IN_URL"; CHAT="$IN_CHAT"; TOKEN="$IN_TOKEN"
           else
             if [ -f flutter-project.zip ]; then AUTO=flutter; elif [ -d android ]; then AUTO=native; else AUTO=web2apk; fi
-            TYPE=$(cfg type "$AUTO"); APP=$(cfg app_name MyApp); PKG=$(cfg package_name com.example.app)
-            VNAME=$(cfg version_name 1.0.0); VCODE=$(cfg version_code 1); BTYPE=$(cfg build_type release)
+            TYPE=$(cfg type "$AUTO"); APP=$(cfg app_name ""); PKG=$(cfg package_name "")
+            VNAME=$(cfg version_name ""); VCODE=$(cfg version_code ""); BTYPE=$(cfg build_type release)
+            # flutter: yang tidak diisi dibiarkan sesuai proyek asli
+            if [ "$TYPE" != flutter ]; then
+              APP=${APP:-MyApp}; PKG=${PKG:-com.example.app}; VNAME=${VNAME:-1.0.0}; VCODE=${VCODE:-1}
+            fi
             URL=$(cfg url https://example.com); CHAT=$(cfg chat_id ""); TOKEN=$(cfg bot_token "")
           fi
 
           # buang karakter yang merusak XML, sed, dan nama file
           APP=$(printf '%s' "$APP" | tr -d '<>&"\047\\|/:*?$`@')
-          [ -n "$APP" ] || APP=MyApp
-          echo "$PKG" | grep -Eq '^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$' || { echo "❌ Package name tidak valid: $PKG"; exit 1; }
-          echo "$VCODE" | grep -Eq '^[1-9][0-9]*$' || { echo "❌ Version code harus angka"; exit 1; }
-          echo "$VNAME" | grep -Eq '^[0-9A-Za-z._-]+$' || { echo "❌ Version name tidak valid"; exit 1; }
+          [ -n "$APP" ] || [ "$TYPE" = flutter ] || APP=MyApp
+          [ -z "$PKG" ] && [ "$TYPE" = flutter ] || echo "$PKG" | grep -Eq '^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$' || { echo "❌ Package name tidak valid: $PKG"; exit 1; }
+          [ -z "$VCODE" ] && [ "$TYPE" = flutter ] || echo "$VCODE" | grep -Eq '^[1-9][0-9]*$' || { echo "❌ Version code harus angka"; exit 1; }
+          [ -z "$VNAME" ] && [ "$TYPE" = flutter ] || echo "$VNAME" | grep -Eq '^[0-9A-Za-z._-]+$' || { echo "❌ Version name tidak valid"; exit 1; }
           [ -n "$TOKEN" ] && echo "::add-mask::$TOKEN"
 
           put PROJECT_TYPE "$TYPE"; put APP_NAME "$APP"; put PACKAGE_NAME "$PKG"
@@ -648,16 +652,21 @@ jobs:
           patch_android() {
             for G in android/app/build.gradle android/app/build.gradle.kts; do
               [ -f "$G" ] || continue
-              sed -i -E "s/(applicationId[[:space:]]*=?[[:space:]]*)[\"'][^\"']*[\"']/\1\"${PACKAGE_NAME}\"/" "$G"
+              [ -z "$PACKAGE_NAME" ] || sed -i -E "s/(applicationId[[:space:]]*=?[[:space:]]*)[\"'][^\"']*[\"']/\1\"${PACKAGE_NAME}\"/" "$G"
             done
             M=android/app/src/main/AndroidManifest.xml
-            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${APP_NAME}\"|" "$M"
+            [ -z "$APP_NAME" ] || sed -i "s|android:label=\"[^\"]*\"|android:label=\"${APP_NAME}\"|" "$M"
             grep -q 'android.permission.INTERNET' "$M" || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
           }
 
           build() {
-            flutter pub get && flutter build apk "--${BUILD_TYPE}" --build-name="$VERSION_NAME" --build-number="$VERSION_CODE"
+            flutter pub get && flutter build apk "--${BUILD_TYPE}" ${VERSION_NAME:+"--build-name=$VERSION_NAME"} ${VERSION_CODE:+"--build-number=$VERSION_CODE"}
           }
+
+          # nama file output & artifact kalau tidak diisi
+          PVER=$(grep -m1 "^version:" pubspec.yaml | awk '{print $2}' | cut -d+ -f1 | tr -cd '0-9A-Za-z._-' || true)
+          echo "OUT_NAME=${APP_NAME:-$PNAME}" >> "$GITHUB_ENV"
+          echo "OUT_VERSION=${VERSION_NAME:-${PVER:-1.0.0}}" >> "$GITHUB_ENV"
 
           [ -d android ] || flutter create --platforms=android --project-name "$PNAME" .
           patch_android
@@ -705,13 +714,13 @@ jobs:
           set -e
           mkdir -p output
           find project/app/build/outputs/apk -name "*.apk" 2>/dev/null | while read f; do
-            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_web2apk.apk"
+            cp "$f" "output/${OUT_NAME:-$APP_NAME}_v${OUT_VERSION:-$VERSION_NAME}_${BUILD_TYPE}_web2apk.apk"
           done
           find flutter-project/build/app/outputs/flutter-apk -name "*.apk" 2>/dev/null | while read f; do
-            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_flutter.apk"
+            cp "$f" "output/${OUT_NAME:-$APP_NAME}_v${OUT_VERSION:-$VERSION_NAME}_${BUILD_TYPE}_flutter.apk"
           done
           find android/app/build/outputs/apk -name "*.apk" 2>/dev/null | while read f; do
-            cp "$f" "output/${APP_NAME}_v${VERSION_NAME}_${BUILD_TYPE}_native.apk"
+            cp "$f" "output/${OUT_NAME:-$APP_NAME}_v${OUT_VERSION:-$VERSION_NAME}_${BUILD_TYPE}_native.apk"
           done
           ls -lh output/
           if [ -z "$(ls -A output 2>/dev/null)" ]; then
@@ -724,7 +733,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP_NAME }}-v${{ env.VERSION_NAME }}-${{ env.BUILD_TYPE }}
+          name: ${{ env.OUT_NAME || env.APP_NAME }}-v${{ env.OUT_VERSION || env.VERSION_NAME }}-${{ env.BUILD_TYPE }}
           path: output/*.apk
           retention-days: 30
           if-no-files-found: error
