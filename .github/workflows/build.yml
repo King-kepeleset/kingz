@@ -649,6 +649,10 @@ jobs:
           flutter --version
           PNAME=$(grep -m1 "^name:" pubspec.yaml | awk "{print \$2}" | tr -d "\r\"'")
 
+          # flutter create menolak huruf besar / simbol
+          DNAME=$(printf '%s' "$PNAME" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_' '_')
+          case "$DNAME" in [a-z]*) ;; *) DNAME="app_$DNAME" ;; esac
+
           patch_android() {
             for G in android/app/build.gradle android/app/build.gradle.kts; do
               [ -f "$G" ] || continue
@@ -668,14 +672,19 @@ jobs:
           echo "OUT_NAME=${APP_NAME:-$PNAME}" >> "$GITHUB_ENV"
           echo "OUT_VERSION=${VERSION_NAME:-${PVER:-1.0.0}}" >> "$GITHUB_ENV"
 
-          [ -d android ] || flutter create --platforms=android --project-name "$PNAME" .
+          [ -d android ] || flutter create --platforms=android --project-name "$DNAME" .
           patch_android
           if ! build; then
             echo "⚠️ Build gagal, coba lagi dengan folder android baru"
+            if [ -z "$PACKAGE_NAME" ]; then
+              PACKAGE_NAME=$(cat android/app/build.gradle android/app/build.gradle.kts 2>/dev/null | grep -E '^[[:space:]]*applicationId[[:space:]=]' | head -n1 | sed -E "s/.*[\"']([^\"']+)[\"'].*/\1/" || true)
+              case "$PACKAGE_NAME" in *'$'*|*' '*) PACKAGE_NAME="" ;; esac
+            fi
             mv android ../android.bak
-            flutter create --platforms=android --project-name "$PNAME" .
+            flutter create --platforms=android --project-name "$DNAME" .
             cp ../android.bak/app/src/main/AndroidManifest.xml android/app/src/main/
             cp -R ../android.bak/app/src/main/res/. android/app/src/main/res/
+            sed -i -E 's/[[:space:]]package="[^"]*"//; s/android:name="[A-Za-z0-9_.]*MainActivity"/android:name=".MainActivity"/' android/app/src/main/AndroidManifest.xml
             [ -f ../android.bak/app/google-services.json ] && cp ../android.bak/app/google-services.json android/app/
             patch_android
             flutter clean
