@@ -71,7 +71,7 @@ jobs:
       # 1. TENTUKAN KONFIGURASI (input / build-config.json / default)
       # ============================================================
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine build configuration
         id: cfg
