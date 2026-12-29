@@ -632,12 +632,31 @@ jobs:
             echo "❌ pubspec.yaml tidak ditemukan setelah unzip"; exit 1
           fi
 
+      - name: Pilih versi Flutter yang cocok
+        if: env.PROJECT_TYPE == 'flutter'
+        shell: bash
+        env:
+          IN_FLUTTER: ${{ inputs.flutter_version }}
+        run: |
+          V="$IN_FLUTTER"
+          P=flutter-project/android/gradle/wrapper/gradle-wrapper.properties
+          G=$(grep -oE 'gradle-[0-9]+\.[0-9]+' "$P" 2>/dev/null | head -n1 | cut -d- -f2 || true)
+          DART=$(grep -E '^[[:space:]]+sdk:[[:space:]]*.*[0-9]' flutter-project/pubspec.yaml | head -n1 | grep -oE '3\.[0-9]+' | head -n1 | cut -d. -f2 || true)
+          if [ -z "$V" ] && [ -n "$G" ] && [ "${DART:-0}" -le 11 ]; then
+            MAJ=${G%.*}; MIN=${G#*.}
+            if [ "$MAJ" -lt 8 ] || { [ "$MAJ" -eq 8 ] && [ "$MIN" -lt 14 ]; }; then V=3.41.9
+            elif [ "$MAJ" -eq 8 ] || { [ "$MAJ" -eq 9 ] && [ "$MIN" -lt 3 ]; }; then V=3.47.9
+            fi
+          fi
+          echo "FLUTTER_PICK=${V:-any}" >> "$GITHUB_ENV"
+          echo "Gradle proyek: ${G:-tidak ada}, Flutter dipakai: ${V:-stable terbaru}"
+
       - name: Setup Flutter SDK
         if: env.PROJECT_TYPE == 'flutter'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: ${{ inputs.flutter_version || 'any' }}
+          flutter-version: ${{ env.FLUTTER_PICK }}
           cache: true
 
       - name: Build Flutter APK
@@ -688,7 +707,11 @@ jobs:
             [ -f ../android.bak/app/google-services.json ] && cp ../android.bak/app/google-services.json android/app/
             patch_android
             flutter clean
-            build
+            if ! build 2>&1 | tee ../build-flutter.log; then
+              echo "===== PENYEBAB GAGAL ====="
+              grep -E -A15 'What went wrong|^lib/.*Error|Error:|version solving failed' ../build-flutter.log | head -n 60
+              exit 1
+            fi
           fi
 
       # ============================================================
