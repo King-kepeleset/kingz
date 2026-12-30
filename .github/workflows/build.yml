@@ -151,6 +151,12 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Atur memori Gradle
+        run: |
+          # file di GRADLE_USER_HOME menimpa gradle.properties milik proyek
+          mkdir -p "$HOME/.gradle"
+          printf '%s\n' 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' 'org.gradle.daemon=false' >> "$HOME/.gradle/gradle.properties"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -673,6 +679,10 @@ jobs:
           case "$DNAME" in [a-z]*) ;; *) DNAME="app_$DNAME" ;; esac
 
           patch_android() {
+            # nama resource sama dengan ekstensi beda bikin build gagal
+            find android/app/src/main/res -type f \( -name '*.jpg' -o -name '*.jpeg' -o -name '*.webp' \) 2>/dev/null | while read -r f; do
+              rm -f "${f%.*}.png"
+            done
             for G in android/app/build.gradle android/app/build.gradle.kts; do
               [ -f "$G" ] || continue
               [ -z "$PACKAGE_NAME" ] || sed -i -E "s/(applicationId[[:space:]]*=?[[:space:]]*)[\"'][^\"']*[\"']/\1\"${PACKAGE_NAME}\"/" "$G"
@@ -702,7 +712,8 @@ jobs:
             mv android ../android.bak
             flutter create --platforms=android --project-name "$DNAME" .
             cp ../android.bak/app/src/main/AndroidManifest.xml android/app/src/main/
-            cp -R ../android.bak/app/src/main/res/. android/app/src/main/res/
+            rm -rf android/app/src/main/res
+            cp -R ../android.bak/app/src/main/res android/app/src/main/
             sed -i -E 's/[[:space:]]package="[^"]*"//; s/android:name="[A-Za-z0-9_.]*MainActivity"/android:name=".MainActivity"/' android/app/src/main/AndroidManifest.xml
             [ -f ../android.bak/app/google-services.json ] && cp ../android.bak/app/google-services.json android/app/
             patch_android
