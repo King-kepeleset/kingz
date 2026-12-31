@@ -615,6 +615,18 @@ jobs:
       # ============================================================
       # 4C. FLUTTER BUILD (butuh flutter-project.zip)
       # ============================================================
+      - name: Ambil source besar dari Release
+        if: env.PROJECT_TYPE == 'flutter'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ID=$(jq -r '.source_asset // empty' build-config.json 2>/dev/null || true)
+          [ -n "$ID" ] || exit 0
+          echo "$ID" | grep -Eq '^[0-9]+$' || { echo "source_asset tidak valid"; exit 1; }
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ID" -o flutter-project.zip
+
       - name: Prepare Flutter project
         if: env.PROJECT_TYPE == 'flutter'
         run: |
