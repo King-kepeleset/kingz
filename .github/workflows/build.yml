@@ -704,8 +704,12 @@ jobs:
             grep -q 'android.permission.INTERNET' "$M" || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
           }
 
+          # release: hanya ARM 32 & 64 bit (HP asli), x86_64 dibuang
+          ABI=""
+          [ "$BUILD_TYPE" = release ] && ABI="--target-platform=android-arm,android-arm64"
+
           build() {
-            flutter pub get && flutter build apk "--${BUILD_TYPE}" ${VERSION_NAME:+"--build-name=$VERSION_NAME"} ${VERSION_CODE:+"--build-number=$VERSION_CODE"}
+            flutter pub get && flutter build apk "--${BUILD_TYPE}" $ABI ${VERSION_NAME:+"--build-name=$VERSION_NAME"} ${VERSION_CODE:+"--build-number=$VERSION_CODE"}
           }
 
           # nama file output & artifact kalau tidak diisi
@@ -736,6 +740,14 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Rincian ukuran APK
+        if: env.PROJECT_TYPE == 'flutter'
+        run: |
+          APK=$(find flutter-project/build/app/outputs/flutter-apk -name '*.apk' | head -n1)
+          echo "Build: $BUILD_TYPE | $(du -h "$APK" | cut -f1)"
+          echo "10 isi terbesar (byte terkompres):"
+          unzip -v "$APK" | awk 'NF>=8 && $3 ~ /^[0-9]+$/ {print $3, $NF}' | sort -rn | head -n 10
 
       # ============================================================
       # 5. SIGN APK (release, semua tipe)
